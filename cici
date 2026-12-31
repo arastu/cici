@@ -1,21 +1,21 @@
 #!/bin/zsh
-# sisi — connect to Cisco AnyConnect VPNs from the macOS terminal, with the
+# cici — connect to Cisco AnyConnect VPNs from the macOS terminal, with the
 # username, password and one-time code handled for you. No browser, no GUI.
 #
-#   sisi setup        create ~/.sisi.conf
-#   sisi connect      connect
-#   sisi help         everything else
+#   cici setup        create ~/.cici.conf
+#   cici connect      connect
+#   cici help         everything else
 #
-# https://github.com/arastu/sisi — MIT license
+# https://github.com/arastu/cici — MIT license
 
-SISI_SELF="${0:A}"
-SISI_CONFIG="${SISI_CONFIG:-$HOME/.sisi.conf}"
-SISI_STATE_DIR="${SISI_STATE_DIR:-$HOME/.sisi}"
-SISI_LOG="$SISI_STATE_DIR/sisi.log"
-SISI_PIDFILE="$SISI_STATE_DIR/openconnect.pid"
-SISI_WRAPPER="$SISI_STATE_DIR/vpnc-script"
-SISI_ENV_LOG="$SISI_STATE_DIR/env-connect.log"
-SISI_STOP_TIMEOUT=10
+CICI_SELF="${0:A}"
+CICI_CONFIG="${CICI_CONFIG:-$HOME/.cici.conf}"
+CICI_STATE_DIR="${CICI_STATE_DIR:-$HOME/.cici}"
+CICI_LOG="$CICI_STATE_DIR/cici.log"
+CICI_PIDFILE="$CICI_STATE_DIR/openconnect.pid"
+CICI_WRAPPER="$CICI_STATE_DIR/vpnc-script"
+CICI_ENV_LOG="$CICI_STATE_DIR/env-connect.log"
+CICI_STOP_TIMEOUT=10
 
 typeset -gA cfg
 
@@ -32,11 +32,11 @@ fail() { print -ru2 -- $'\e[31m✗\e[0m '"$*"; return 1; }
 find_tools() {
     local prefix
     for prefix in /opt/homebrew /usr/local; do
-        [[ -z "$SISI_OPENCONNECT" && -x "$prefix/bin/openconnect" ]] && SISI_OPENCONNECT="$prefix/bin/openconnect"
-        [[ -z "$SISI_VPNC_SCRIPT" && -x "$prefix/etc/vpnc/vpnc-script" ]] && SISI_VPNC_SCRIPT="$prefix/etc/vpnc/vpnc-script"
+        [[ -z "$CICI_OPENCONNECT" && -x "$prefix/bin/openconnect" ]] && CICI_OPENCONNECT="$prefix/bin/openconnect"
+        [[ -z "$CICI_VPNC_SCRIPT" && -x "$prefix/etc/vpnc/vpnc-script" ]] && CICI_VPNC_SCRIPT="$prefix/etc/vpnc/vpnc-script"
     done
-    [[ -x "$SISI_OPENCONNECT" ]] || { fail "openconnect not found — run: brew install openconnect"; return 1; }
-    [[ -x "$SISI_VPNC_SCRIPT" ]] || { fail "vpnc-script not found — run: brew reinstall openconnect"; return 1; }
+    [[ -x "$CICI_OPENCONNECT" ]] || { fail "openconnect not found — run: brew install openconnect"; return 1; }
+    [[ -x "$CICI_VPNC_SCRIPT" ]] || { fail "vpnc-script not found — run: brew reinstall openconnect"; return 1; }
 }
 
 # ── Config ───────────────────────────────────────────────────────────────────
@@ -46,8 +46,8 @@ find_tools() {
 load_config() {
     local line key value
     cfg=()
-    [[ -r "$SISI_CONFIG" ]] || { fail "no config at $SISI_CONFIG — run: sisi setup"; return 1; }
-    [[ "$(stat -f '%Lp' "$SISI_CONFIG" 2>/dev/null)" == 600 ]] || chmod 600 "$SISI_CONFIG"
+    [[ -r "$CICI_CONFIG" ]] || { fail "no config at $CICI_CONFIG — run: cici setup"; return 1; }
+    [[ "$(stat -f '%Lp' "$CICI_CONFIG" 2>/dev/null)" == 600 ]] || chmod 600 "$CICI_CONFIG"
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
         [[ "$line" == [a-z_]*=* ]] || continue
@@ -56,10 +56,10 @@ load_config() {
             value="${value[2,-2]}"
         fi
         cfg[$key]="$value"
-    done < "$SISI_CONFIG"
+    done < "$CICI_CONFIG"
 
-    [[ -n "${cfg[address]}" ]] || { fail "'address' is missing in $SISI_CONFIG"; return 1; }
-    [[ -n "${cfg[user]}" ]]    || { fail "'user' is missing in $SISI_CONFIG"; return 1; }
+    [[ -n "${cfg[address]}" ]] || { fail "'address' is missing in $CICI_CONFIG"; return 1; }
+    [[ -n "${cfg[user]}" ]]    || { fail "'user' is missing in $CICI_CONFIG"; return 1; }
     case "${cfg[dns]:=split}" in
         split|none) ;;
         *) fail "dns='${cfg[dns]}' is not split or none"; return 1 ;;
@@ -78,24 +78,24 @@ valid_route() {
     [[ "$1" == <0-255>.<0-255>.<0-255>.<0-255> || "$1" == <0-255>.<0-255>.<0-255>.<0-255>/<1-32> ]]
 }
 
-# Keep the template below identical to sisi.conf.example
+# Keep the template below identical to cici.conf.example
 cmd_setup() {
-    if [[ -e "$SISI_CONFIG" ]]; then
-        say "Config already exists: $SISI_CONFIG"
+    if [[ -e "$CICI_CONFIG" ]]; then
+        say "Config already exists: $CICI_CONFIG"
         return 0
     fi
-    ( umask 077; cat > "$SISI_CONFIG" <<'CONF'
-# sisi config: key=value, one per line, no spaces around "=".
+    ( umask 077; cat > "$CICI_CONFIG" <<'CONF'
+# cici config: key=value, one per line, no spaces around "=".
 
 address=vpn.example.com
 user=your.username
 
 # Leave the password out to be asked for it, or read it from a command:
 #password=your-password
-#password_cmd=security find-generic-password -w -s sisi-password
+#password_cmd=security find-generic-password -w -s cici-password
 
 # One-time code. Give the base32 secret (or otpauth:// link) to have the code
-# generated, or a command that prints a code. With neither, sisi asks for it.
+# generated, or a command that prints a code. With neither, cici asks for it.
 #totp=BASE32SECRET
 #totp_cmd=op item get "Work VPN" --otp
 # The gateway wants no code at all:
@@ -114,8 +114,8 @@ user=your.username
 #servercert=pin-sha256:...
 CONF
     ) || return 1
-    good "Created $SISI_CONFIG"
-    say  "  Edit it, then run: sisi connect"
+    good "Created $CICI_CONFIG"
+    say  "  Edit it, then run: cici connect"
 }
 
 # ── Credentials ──────────────────────────────────────────────────────────────
@@ -208,16 +208,16 @@ get_credentials() {
 write_wrapper() {  # <gateway|routes|full>
     {
         print -r -- "#!/bin/sh"
-        print -r -- "# Generated by sisi — do not edit."
-        print -r -- "STOCK='$SISI_VPNC_SCRIPT'"
-        print -r -- "STATE_DIR='$SISI_STATE_DIR'"
+        print -r -- "# Generated by cici — do not edit."
+        print -r -- "STOCK='$CICI_VPNC_SCRIPT'"
+        print -r -- "STATE_DIR='$CICI_STATE_DIR'"
         print -r -- "MODE='$1'"
         print -r -- "ROUTES='${cfg[routes]}'"
         print -r -- "DNS_MODE='${cfg[dns]}'"
         print -r -- "DNS_DOMAINS='${cfg[dns_domains]}'"
         cat <<'EOF'
 
-# What the gateway pushed, for `sisi env` and `sisi status`
+# What the gateway pushed, for `cici env` and `cici status`
 env | grep -E '^(CISCO|INTERNAL|VPNGATEWAY|TUNDEV)' | sort > "$STATE_DIR/env-${reason:-unknown}.log" 2>/dev/null
 
 case "$MODE" in
@@ -269,7 +269,7 @@ set State:/Network/Service/$TUNDEV/IPv4
 close
 SCUTIL
             else
-                echo "sisi: no VPN DNS set up (servers='$vpn_dns' domains='$vpn_domains') — set dns_domains if internal names do not resolve" >&2
+                echo "cici: no VPN DNS set up (servers='$vpn_dns' domains='$vpn_domains') — set dns_domains if internal names do not resolve" >&2
             fi
             ;;
         disconnect)
@@ -284,17 +284,17 @@ SCUTIL
 fi
 exit $rc
 EOF
-    } > "$SISI_WRAPPER" && chmod 755 "$SISI_WRAPPER"
+    } > "$CICI_WRAPPER" && chmod 755 "$CICI_WRAPPER"
 }
 
 # ── State ────────────────────────────────────────────────────────────────────
 
-pushed() { sed -n "s/^$1=//p" "$SISI_ENV_LOG" 2>/dev/null | head -1; }
+pushed() { sed -n "s/^$1=//p" "$CICI_ENV_LOG" 2>/dev/null | head -1; }
 
-# Every OpenConnect started by sisi, recognised by its pid-file argument, so
+# Every OpenConnect started by cici, recognised by its pid-file argument, so
 # other VPNs are never touched.
-sisi_pids() {
-    ps -ax -o pid=,command= | awk -v bin="$SISI_OPENCONNECT" -v arg="--pid-file $SISI_PIDFILE" '
+cici_pids() {
+    ps -ax -o pid=,command= | awk -v bin="$CICI_OPENCONNECT" -v arg="--pid-file $CICI_PIDFILE" '
         $2 == bin && index($0, arg) { print $1 }'
 }
 
@@ -303,7 +303,7 @@ tunnel_device() {
     [[ -n "$dev" ]] && ifconfig "$dev" >/dev/null 2>&1 && print -r -- "$dev"
 }
 
-is_connected() { [[ -n "$(sisi_pids)" && -n "$(tunnel_device)" ]]; }
+is_connected() { [[ -n "$(cici_pids)" && -n "$(tunnel_device)" ]]; }
 
 route_field() { route -n get "$1" 2>/dev/null | awk -v f="$2:" '$1 == f { print $2 }'; }
 
@@ -361,14 +361,14 @@ cmd_connect() {  # [--full] [--debug]
     local creds="" ip
     local -a pinned
     get_credentials || return 1
-    rm -f "$SISI_STATE_DIR"/env-*.log(N) "$SISI_PIDFILE"
-    write_wrapper "$mode" || { fail "cannot write $SISI_WRAPPER"; return 1; }
+    rm -f "$CICI_STATE_DIR"/env-*.log(N) "$CICI_PIDFILE"
+    write_wrapper "$mode" || { fail "cannot write $CICI_WRAPPER"; return 1; }
     prepare_gateway_route
 
     local server="${cfg[address]}"
     [[ "$server" == https://* ]] || server="https://$server"
     local -a args
-    args=(--protocol=anyconnect --script "$SISI_WRAPPER" --pid-file "$SISI_PIDFILE"
+    args=(--protocol=anyconnect --script "$CICI_WRAPPER" --pid-file "$CICI_PIDFILE"
           --user "${cfg[user]}" --passwd-on-stdin)
     [[ -n "${cfg[authgroup]}" ]]  && args+=(--authgroup "${cfg[authgroup]}")
     [[ -n "${cfg[servercert]}" ]] && args+=(--servercert "${cfg[servercert]}")
@@ -376,11 +376,11 @@ cmd_connect() {  # [--full] [--debug]
     say "Connecting to ${cfg[address]} as ${cfg[user]} ..."
     local rc
     if (( debug )); then
-        print -r -- "$creds" | sudo "$SISI_OPENCONNECT" "${args[@]}" -v "$server"
+        print -r -- "$creds" | sudo "$CICI_OPENCONNECT" "${args[@]}" -v "$server"
         rc=${pipestatus[2]}
     else
         # one attempt only: repeating a wrong password can lock the account
-        print -r -- "$creds" | sudo "$SISI_OPENCONNECT" "${args[@]}" --background "$server" > "$SISI_LOG" 2>&1
+        print -r -- "$creds" | sudo "$CICI_OPENCONNECT" "${args[@]}" --background "$server" > "$CICI_LOG" 2>&1
         rc=${pipestatus[2]}
         if (( rc == 0 )); then
             sleep 1
@@ -391,8 +391,8 @@ cmd_connect() {  # [--full] [--debug]
             rc=1
         fi
         stop_openconnect
-        fail "Could not connect. Last lines of $SISI_LOG:"
-        tail -n 12 "$SISI_LOG" >&2
+        fail "Could not connect. Last lines of $CICI_LOG:"
+        tail -n 12 "$CICI_LOG" >&2
     fi
     if (( rc != 0 )); then
         for ip in "${pinned[@]}"; do sudo route -n delete -host "$ip" >/dev/null 2>&1; done
@@ -403,31 +403,31 @@ cmd_connect() {  # [--full] [--debug]
 stop_openconnect() {
     local -a pids
     local waited=0 dev
-    pids=(${(f)"$(sisi_pids)"})
+    pids=(${(f)"$(cici_pids)"})
     (( ${#pids} )) || return 0
     dev="$(tunnel_device)"
     # SIGINT lets OpenConnect put routes and DNS back; SIGKILL does not
     sudo kill -INT "${pids[@]}" || { fail "could not stop OpenConnect"; return 1; }
-    while [[ -n "$(sisi_pids)" ]] && (( waited < SISI_STOP_TIMEOUT * 2 )); do
+    while [[ -n "$(cici_pids)" ]] && (( waited < CICI_STOP_TIMEOUT * 2 )); do
         sleep 0.5
         (( waited += 1 ))
     done
-    pids=(${(f)"$(sisi_pids)"})
+    pids=(${(f)"$(cici_pids)"})
     if (( ${#pids} )); then
-        warn "OpenConnect did not stop in ${SISI_STOP_TIMEOUT}s, forcing it"
+        warn "OpenConnect did not stop in ${CICI_STOP_TIMEOUT}s, forcing it"
         sudo kill -KILL "${pids[@]}"
         sleep 1
-        [[ -z "$(sisi_pids)" ]] || { fail "OpenConnect is still running"; return 1; }
+        [[ -z "$(cici_pids)" ]] || { fail "OpenConnect is still running"; return 1; }
         if [[ -n "$dev" ]]; then
             print -l open "remove State:/Network/Service/$dev/DNS" \
                 "remove State:/Network/Service/$dev/IPv4" close | sudo scutil >/dev/null 2>&1
         fi
     fi
-    rm -f "$SISI_PIDFILE"
+    rm -f "$CICI_PIDFILE"
 }
 
 cmd_disconnect() {
-    if [[ -z "$(sisi_pids)" ]]; then
+    if [[ -z "$(cici_pids)" ]]; then
         say "Not connected"
         return 0
     fi
@@ -450,7 +450,7 @@ cmd_status() {
     fi
     good "Connected to ${cfg[address]}"
     say  "  Tunnel   $dev  $(pushed INTERNAL_IP4_ADDRESS)"
-    say  "  Uptime   $(ps -o etime= -p "$(sisi_pids | head -1)" | tr -d ' ')"
+    say  "  Uptime   $(ps -o etime= -p "$(cici_pids | head -1)" | tr -d ' ')"
     say  "  Routing  $routing"
     servers="$(pushed INTERNAL_IP4_DNS)"
     domains="$(pushed CISCO_DEF_DOMAIN) ${cfg[dns_domains]}"
@@ -464,7 +464,7 @@ cmd_status() {
 
 cmd_test() {  # <host|ip>
     local target="$1" ip dev iface
-    [[ -n "$target" ]] || { say "usage: sisi test <host|ip>"; return 2; }
+    [[ -n "$target" ]] || { say "usage: cici test <host|ip>"; return 2; }
     if [[ "$target" == <0-255>.<0-255>.<0-255>.<0-255> ]]; then
         ip="$target"
     else
@@ -482,56 +482,56 @@ cmd_test() {  # <host|ip>
 }
 
 cmd_launcher() {
-    local dir="${1:-$SISI_STATE_DIR/launcher}" spec name title mode
+    local dir="${1:-$CICI_STATE_DIR/launcher}" spec name title mode
     mkdir -p "$dir" || return 1
     for spec in "connect:VPN Connect:compact" "disconnect:VPN Disconnect:compact" \
                 "toggle:VPN Toggle:compact" "status:VPN Status:fullOutput"; do
         IFS=: read -r name title mode <<< "$spec"
-        cat > "$dir/sisi-$name.sh" <<EOF
+        cat > "$dir/cici-$name.sh" <<EOF
 #!/bin/zsh
 # @raycast.schemaVersion 1
 # @raycast.title $title
 # @raycast.mode $mode
-# @raycast.packageName sisi
-exec "$SISI_SELF" $name
+# @raycast.packageName cici
+exec "$CICI_SELF" $name
 EOF
-        chmod 755 "$dir/sisi-$name.sh"
+        chmod 755 "$dir/cici-$name.sh"
     done
     good "Launcher commands written to $dir"
     say  "  Add that folder in Raycast (Script Commands) or import it in Tinycast."
-    say  "  They need the rule from 'sisi sudoers', and password and totp in the config."
+    say  "  They need the rule from 'cici sudoers', and password and totp in the config."
 }
 
 cmd_sudoers() {
     local me; me="$(id -un)"
     cat <<EOF
-# Lets sisi run without asking for your Mac password. Install with:
-#   sisi sudoers | sudo tee /etc/sudoers.d/sisi >/dev/null && sudo chmod 440 /etc/sudoers.d/sisi
+# Lets cici run without asking for your Mac password. Install with:
+#   cici sudoers | sudo tee /etc/sudoers.d/cici >/dev/null && sudo chmod 440 /etc/sudoers.d/cici
 # OpenConnect runs scripts as root, so this effectively gives $me passwordless root.
-$me ALL=(root) NOPASSWD: $SISI_OPENCONNECT, /bin/kill, /sbin/route, /usr/sbin/scutil
+$me ALL=(root) NOPASSWD: $CICI_OPENCONNECT, /bin/kill, /sbin/route, /usr/sbin/scutil
 EOF
 }
 
 cmd_help() {
     cat <<'EOF'
-sisi — Cisco AnyConnect VPN from the terminal
+cici — Cisco AnyConnect VPN from the terminal
 
-  sisi connect           connect (one login attempt)
-  sisi connect --full    send all IPv4 traffic through the VPN this time
-  sisi connect --debug   stay in the foreground and show OpenConnect's output
-  sisi disconnect        disconnect, restoring routes and DNS
-  sisi toggle            connect if down, disconnect if up
-  sisi reconnect         disconnect, then connect with the current config
-  sisi status            tunnel, routing and DNS
-  sisi test <host|ip>    does traffic to this host use the VPN?
-  sisi env               what the gateway pushed on the last connect
-  sisi logs              OpenConnect's output from the last connect
-  sisi setup             create the config file
-  sisi launcher [dir]    write Raycast / Tinycast commands
-  sisi sudoers           print a passwordless-sudo rule
+  cici connect           connect (one login attempt)
+  cici connect --full    send all IPv4 traffic through the VPN this time
+  cici connect --debug   stay in the foreground and show OpenConnect's output
+  cici disconnect        disconnect, restoring routes and DNS
+  cici toggle            connect if down, disconnect if up
+  cici reconnect         disconnect, then connect with the current config
+  cici status            tunnel, routing and DNS
+  cici test <host|ip>    does traffic to this host use the VPN?
+  cici env               what the gateway pushed on the last connect
+  cici logs              OpenConnect's output from the last connect
+  cici setup             create the config file
+  cici launcher [dir]    write Raycast / Tinycast commands
+  cici sudoers           print a passwordless-sudo rule
 
-  Config  ~/.sisi.conf   (or set SISI_CONFIG)
-  State   ~/.sisi/
+  Config  ~/.cici.conf   (or set CICI_CONFIG)
+  State   ~/.cici/
 EOF
 }
 
@@ -543,10 +543,10 @@ main() {
         setup)          cmd_setup; return ;;
     esac
 
-    mkdir -p "$SISI_STATE_DIR" && chmod 700 "$SISI_STATE_DIR" || return 1
+    mkdir -p "$CICI_STATE_DIR" && chmod 700 "$CICI_STATE_DIR" || return 1
     case "$cmd" in
-        env)  [[ -r "$SISI_ENV_LOG" ]] && cat "$SISI_ENV_LOG" || say "No connection recorded yet"; return ;;
-        logs) [[ -r "$SISI_LOG" ]] && cat "$SISI_LOG" || say "No log yet"; return ;;
+        env)  [[ -r "$CICI_ENV_LOG" ]] && cat "$CICI_ENV_LOG" || say "No connection recorded yet"; return ;;
+        logs) [[ -r "$CICI_LOG" ]] && cat "$CICI_LOG" || say "No log yet"; return ;;
     esac
 
     find_tools || return 1
@@ -564,7 +564,7 @@ main() {
         reconnect) cmd_disconnect && cmd_connect "$@" ;;
         status)    cmd_status ;;
         test)      cmd_test "$@" ;;
-        *)         fail "unknown command: $cmd (try: sisi help)"; return 2 ;;
+        *)         fail "unknown command: $cmd (try: cici help)"; return 2 ;;
     esac
 }
 

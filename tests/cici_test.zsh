@@ -1,9 +1,9 @@
 #!/bin/zsh
 # Offline tests: no VPN, no root, no change to real routes or DNS.
-#   zsh tests/sisi_test.zsh
+#   zsh tests/cici_test.zsh
 
 ROOT="${0:A:h:h}"
-T="$(mktemp -d "${TMPDIR:-/tmp}/sisi-test.XXXXXX")"
+T="$(mktemp -d "${TMPDIR:-/tmp}/cici-test.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/state"
 
@@ -17,27 +17,27 @@ cat > "$T/scutil-in"
 SCUTIL
 chmod +x "$T/bin/"*
 
-SISI_CONFIG="$T/sisi.conf" SISI_STATE_DIR="$T/state" SISI_VPNC_SCRIPT="$T/bin/stock"
-source "$ROOT/sisi"
+CICI_CONFIG="$T/cici.conf" CICI_STATE_DIR="$T/state" CICI_VPNC_SCRIPT="$T/bin/stock"
+source "$ROOT/cici"
 
 passed=0 failed=0
 check() {  # <name> <expected> <actual>
     if [[ "$2" == "$3" ]]; then print -r -- "  ok   $1"; (( passed += 1 ))
     else print -r -- "  FAIL $1: expected [$2], got [$3]"; (( failed += 1 )); fi
 }
-config() { print -rl -- "address=vpn.example.com" "user=jane" "$@" > "$SISI_CONFIG"; load_config 2>/dev/null; }
+config() { print -rl -- "address=vpn.example.com" "user=jane" "$@" > "$CICI_CONFIG"; load_config 2>/dev/null; }
 run_wrapper() {  # <reason> [VAR=value ...]
     local reason="$1"; shift
     rm -f "$T/stock-env" "$T/scutil-in"
     env -i PATH="$T/bin:$PATH" reason="$reason" TUNDEV=utun9 INTERNAL_IP4_ADDRESS=10.9.0.2 \
-        INTERNAL_IP4_DNS="10.9.0.53" CISCO_DEF_DOMAIN=example.com "$@" /bin/sh "$SISI_WRAPPER" 2>/dev/null
+        INTERNAL_IP4_DNS="10.9.0.53" CISCO_DEF_DOMAIN=example.com "$@" /bin/sh "$CICI_WRAPPER" 2>/dev/null
 }
 stock() { sed -n "s/^$1=//p" "$T/stock-env"; }
 
 print "config"
 config 'password="a\b$c`d=e"'
 check "password is literal"      'a\b$c`d=e' "${cfg[password]}"
-check "file made private"        600 "$(stat -f '%Lp' "$SISI_CONFIG")"
+check "file made private"        600 "$(stat -f '%Lp' "$CICI_CONFIG")"
 config 'routes=10.0.0.0/8 10.1.2.3'; check "valid routes accepted" 0 $?
 config 'routes=0.0.0.0/0';           check "/0 rejected" 1 $?
 config 'routes=300.1.1.1/8';         check "bad octet rejected" 1 $?

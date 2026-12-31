@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# sisi installer: OpenConnect from Homebrew plus one script on your PATH.
+# cici installer: OpenConnect from Homebrew plus one script on your PATH.
 set -euo pipefail
 
-REPO_URL="https://raw.githubusercontent.com/arastu/sisi/main"
+REPO_URL="https://raw.githubusercontent.com/arastu/cici/main"
 die() { echo "✗ $*" >&2; exit 1; }
 
 main() {
-  [[ "$(uname)" == "Darwin" ]] || die "sisi requires macOS"
+  [[ "$(uname)" == "Darwin" ]] || die "cici requires macOS"
   command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
   command -v python3 >/dev/null || die "python3 is required: brew install python"
 
@@ -18,21 +18,21 @@ main() {
   local bin tmp src
   bin="$(brew --prefix)/bin"
   tmp="$(mktemp)"
-  src="$(dirname "${BASH_SOURCE[0]:-/nonexistent/x}")/sisi"
+  src="$(dirname "${BASH_SOURCE[0]:-/nonexistent/x}")/cici"
   if [[ -f "$src" ]]; then
     cp "$src" "$tmp"
   else
-    curl -fsSL "$REPO_URL/sisi" -o "$tmp" || die "Download failed"
+    curl -fsSL "$REPO_URL/cici" -o "$tmp" || die "Download failed"
   fi
-  install -m 755 "$tmp" "$bin/sisi"
+  install -m 755 "$tmp" "$bin/cici"
   rm -f "$tmp"
-  echo "✓ Installed $bin/sisi"
+  echo "✓ Installed $bin/cici"
 
-  "$bin/sisi" setup
+  "$bin/cici" setup
   echo
   echo "Next:"
-  echo "  nano ~/.sisi.conf"
-  echo "  sisi connect"
+  echo "  nano ~/.cici.conf"
+  echo "  cici connect"
 }
 
 main "$@"

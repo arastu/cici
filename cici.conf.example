@@ -1,14 +1,14 @@
-# sisi config: key=value, one per line, no spaces around "=".
+# cici config: key=value, one per line, no spaces around "=".
 
 address=vpn.example.com
 user=your.username
 
 # Leave the password out to be asked for it, or read it from a command:
 #password=your-password
-#password_cmd=security find-generic-password -w -s sisi-password
+#password_cmd=security find-generic-password -w -s cici-password
 
 # One-time code. Give the base32 secret (or otpauth:// link) to have the code
-# generated, or a command that prints a code. With neither, sisi asks for it.
+# generated, or a command that prints a code. With neither, cici asks for it.
 #totp=BASE32SECRET
 #totp_cmd=op item get "Work VPN" --otp
 # The gateway wants no code at all:
