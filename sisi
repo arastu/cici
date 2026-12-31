@@ -1,0 +1,571 @@
+#!/bin/zsh
+# sisi — connect to Cisco AnyConnect VPNs from the macOS terminal, with the
+# username, password and one-time code handled for you. No browser, no GUI.
+#
+#   sisi setup        create ~/.sisi.conf
+#   sisi connect      connect
+#   sisi help         everything else
+#
+# https://github.com/arastu/sisi — MIT license
+
+SISI_SELF="${0:A}"
+SISI_CONFIG="${SISI_CONFIG:-$HOME/.sisi.conf}"
+SISI_STATE_DIR="${SISI_STATE_DIR:-$HOME/.sisi}"
+SISI_LOG="$SISI_STATE_DIR/sisi.log"
+SISI_PIDFILE="$SISI_STATE_DIR/openconnect.pid"
+SISI_WRAPPER="$SISI_STATE_DIR/vpnc-script"
+SISI_ENV_LOG="$SISI_STATE_DIR/env-connect.log"
+SISI_STOP_TIMEOUT=10
+
+typeset -gA cfg
+
+# ── Output ───────────────────────────────────────────────────────────────────
+
+say()  { print -r -- "$*"; }
+good() { print -r -- $'\e[32m●\e[0m '"$*"; }
+warn() { print -ru2 -- $'\e[33m!\e[0m '"$*"; }
+fail() { print -ru2 -- $'\e[31m✗\e[0m '"$*"; return 1; }
+
+# ── Dependencies ─────────────────────────────────────────────────────────────
+
+# Homebrew lives in /opt/homebrew on Apple Silicon and /usr/local on Intel
+find_tools() {
+    local prefix
+    for prefix in /opt/homebrew /usr/local; do
+        [[ -z "$SISI_OPENCONNECT" && -x "$prefix/bin/openconnect" ]] && SISI_OPENCONNECT="$prefix/bin/openconnect"
+        [[ -z "$SISI_VPNC_SCRIPT" && -x "$prefix/etc/vpnc/vpnc-script" ]] && SISI_VPNC_SCRIPT="$prefix/etc/vpnc/vpnc-script"
+    done
+    [[ -x "$SISI_OPENCONNECT" ]] || { fail "openconnect not found — run: brew install openconnect"; return 1; }
+    [[ -x "$SISI_VPNC_SCRIPT" ]] || { fail "vpnc-script not found — run: brew reinstall openconnect"; return 1; }
+}
+
+# ── Config ───────────────────────────────────────────────────────────────────
+
+# key=value lines. They are parsed, never executed, so a password may contain
+# any character. Matching outer quotes are removed.
+load_config() {
+    local line key value
+    cfg=()
+    [[ -r "$SISI_CONFIG" ]] || { fail "no config at $SISI_CONFIG — run: sisi setup"; return 1; }
+    [[ "$(stat -f '%Lp' "$SISI_CONFIG" 2>/dev/null)" == 600 ]] || chmod 600 "$SISI_CONFIG"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" == [a-z_]*=* ]] || continue
+        key="${line%%=*}" value="${line#*=}"
+        if (( ${#value} >= 2 )) && [[ "$value" == \"*\" || "$value" == \'*\' ]]; then
+            value="${value[2,-2]}"
+        fi
+        cfg[$key]="$value"
+    done < "$SISI_CONFIG"
+
+    [[ -n "${cfg[address]}" ]] || { fail "'address' is missing in $SISI_CONFIG"; return 1; }
+    [[ -n "${cfg[user]}" ]]    || { fail "'user' is missing in $SISI_CONFIG"; return 1; }
+    case "${cfg[dns]:=split}" in
+        split|none) ;;
+        *) fail "dns='${cfg[dns]}' is not split or none"; return 1 ;;
+    esac
+    if [[ -n "${cfg[dns_domains]}" && "${cfg[dns_domains]}" == *[^A-Za-z0-9.\ -]* ]]; then
+        fail "dns_domains must be domain names separated by spaces"; return 1
+    fi
+    local cidr
+    for cidr in ${=cfg[routes]}; do
+        valid_route "$cidr" || { fail "routes: '$cidr' is not an IPv4 network like 10.0.0.0/8"; return 1; }
+    done
+    return 0
+}
+
+valid_route() {
+    [[ "$1" == <0-255>.<0-255>.<0-255>.<0-255> || "$1" == <0-255>.<0-255>.<0-255>.<0-255>/<1-32> ]]
+}
+
+cmd_setup() {
+    if [[ -e "$SISI_CONFIG" ]]; then
+        say "Config already exists: $SISI_CONFIG"
+        return 0
+    fi
+    ( umask 077; cat > "$SISI_CONFIG" <<'CONF'
+# sisi config: key=value, one per line, no spaces around "=".
+
+address=vpn.example.com
+user=your.username
+
+# Leave the password out to be asked for it, or read it from a command:
+#password=your-password
+#password_cmd=security find-generic-password -w -s sisi-password
+
+# One-time code. Give the base32 secret (or otpauth:// link) to have the code
+# generated, or a command that prints a code. With neither, sisi asks for it.
+#totp=BASE32SECRET
+#totp_cmd=op item get "Work VPN" --otp
+# The gateway wants no code at all:
+#otp=no
+
+# Networks to send through the VPN. Without this the gateway decides.
+#routes=10.0.0.0/8 172.16.0.0/12
+
+# split: the VPN's DNS servers answer only for the VPN's domains (default)
+# none : leave DNS alone
+#dns=split
+#dns_domains=corp.example.com
+
+# Only if the gateway needs them:
+#authgroup=Employees
+#servercert=pin-sha256:...
+CONF
+    ) || return 1
+    good "Created $SISI_CONFIG"
+    say  "  Edit it, then run: sisi connect"
+}
+
+# ── Credentials ──────────────────────────────────────────────────────────────
+
+ask() {  # ask <prompt> [hidden] → REPLY
+    REPLY=""
+    if ! { : < /dev/tty } 2>/dev/null; then
+        fail "${1} is needed, but there is no terminal to ask in"
+        return 1
+    fi
+    print -n -- "$1: " > /dev/tty
+    if [[ "$2" == hidden ]]; then
+        IFS= read -rs REPLY < /dev/tty
+        print > /dev/tty
+    else
+        IFS= read -r REPLY < /dev/tty
+    fi
+    [[ -n "$REPLY" ]] || { fail "nothing entered"; return 1; }
+}
+
+from_command() {  # from_command <key> → REPLY (first line of its output)
+    REPLY="$(eval "${cfg[$1]}")"
+    REPLY="${REPLY%%$'\n'*}"
+    [[ -n "$REPLY" ]] || { fail "$1 printed nothing"; return 1; }
+}
+
+# Secret on stdin (base32 or otpauth://), code on stdout. The optional argument
+# is a Unix time, for the tests.
+totp_code() {
+    python3 -I -c '
+import base64, hashlib, hmac, re, struct, sys, time
+from urllib.parse import parse_qs, urlsplit
+secret, digits, period = sys.stdin.read().strip(), 6, 30
+algorithm = "SHA1"
+if secret.startswith("otpauth://"):
+    q = parse_qs(urlsplit(secret).query)
+    secret = q.get("secret", [""])[0]
+    digits = int(q.get("digits", [6])[0])
+    period = int(q.get("period", [30])[0])
+    algorithm = q.get("algorithm", ["SHA1"])[0].upper()
+secret = re.sub(r"[\s=-]", "", secret).upper()
+try:
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    digest = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.sha512}[algorithm]
+    assert key
+except Exception:
+    sys.exit("totp is not a valid base32 secret or otpauth:// link")
+if len(sys.argv) > 1:
+    now = int(sys.argv[1])
+else:
+    # a code about to expire may be stale by the time the gateway checks it
+    left = period - time.time() % period
+    if left < 4:
+        time.sleep(left + 0.2)
+    now = int(time.time())
+mac = hmac.new(key, struct.pack(">Q", now // period), digest).digest()
+off = mac[-1] & 15
+print(str((struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF) % 10 ** digits).zfill(digits))
+' "$@"
+}
+
+# Sets creds to what OpenConnect reads: the password, then the one-time code.
+get_credentials() {
+    if [[ -n "${cfg[password_cmd]}" ]]; then
+        from_command password_cmd || return 1
+    elif [[ -n "${cfg[password]}" ]]; then
+        REPLY="${cfg[password]}"
+    else
+        ask "Password for ${cfg[user]}" hidden || return 1
+    fi
+    creds="$REPLY"
+
+    [[ "${cfg[otp]}" == no ]] && return 0
+    if [[ -n "${cfg[totp_cmd]}" ]]; then
+        from_command totp_cmd || return 1
+    elif [[ -n "${cfg[totp]}" ]]; then
+        REPLY="$(print -r -- "${cfg[totp]}" | totp_code)"
+        [[ -n "$REPLY" ]] || { fail "could not generate the one-time code"; return 1; }
+    else
+        ask "One-time code" || return 1
+    fi
+    creds+=$'\n'"${REPLY//[[:space:]]/}"
+}
+
+# ── Tunnel script ────────────────────────────────────────────────────────────
+
+# OpenConnect runs this as root in place of the stock vpnc-script. It adjusts
+# routes and DNS, then hands over. Settings are baked in because root does not
+# see this shell's variables.
+write_wrapper() {  # <gateway|routes|full>
+    {
+        print -r -- "#!/bin/sh"
+        print -r -- "# Generated by sisi — do not edit."
+        print -r -- "STOCK='$SISI_VPNC_SCRIPT'"
+        print -r -- "STATE_DIR='$SISI_STATE_DIR'"
+        print -r -- "MODE='$1'"
+        print -r -- "ROUTES='${cfg[routes]}'"
+        print -r -- "DNS_MODE='${cfg[dns]}'"
+        print -r -- "DNS_DOMAINS='${cfg[dns_domains]}'"
+        cat <<'EOF'
+
+# What the gateway pushed, for `sisi env` and `sisi status`
+env | grep -E '^(CISCO|INTERNAL|VPNGATEWAY|TUNDEV)' | sort > "$STATE_DIR/env-${reason:-unknown}.log" 2>/dev/null
+
+case "$MODE" in
+    routes)
+        # vpnc-script leaves the default route alone when an include list exists
+        i=0
+        for cidr in $ROUTES; do
+            addr="${cidr%/*}"; len="${cidr#*/}"
+            [ "$len" = "$cidr" ] && len=32
+            m=$(( (0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF ))
+            mask="$(( (m >> 24) & 255 )).$(( (m >> 16) & 255 )).$(( (m >> 8) & 255 )).$(( m & 255 ))"
+            export "CISCO_SPLIT_INC_${i}_ADDR=$addr"
+            export "CISCO_SPLIT_INC_${i}_MASK=$mask"
+            export "CISCO_SPLIT_INC_${i}_MASKLEN=$len"
+            i=$(( i + 1 ))
+        done
+        export CISCO_SPLIT_INC=$i
+        ;;
+    full)
+        unset CISCO_SPLIT_INC
+        ;;
+esac
+
+# The stock script would write the VPN's DNS servers into System Settings, where
+# a crash leaves them behind. Hide them and register a scoped resolver instead.
+vpn_dns="$INTERNAL_IP4_DNS"
+vpn_domains="$(echo $CISCO_DEF_DOMAIN $DNS_DOMAINS)"
+unset INTERNAL_IP4_DNS CISCO_DEF_DOMAIN
+
+"$STOCK" "$@"
+rc=$?
+
+if [ "$DNS_MODE" = split ] && [ -n "$TUNDEV" ]; then
+    case "$reason" in
+        connect|reconnect)
+            if [ -n "$vpn_dns" ] && [ -n "$vpn_domains" ]; then
+                scutil >/dev/null 2>&1 <<SCUTIL
+open
+d.init
+d.add ServerAddresses * $vpn_dns
+d.add SupplementalMatchDomains * $vpn_domains
+d.add SearchDomains * $vpn_domains
+set State:/Network/Service/$TUNDEV/DNS
+d.init
+d.add Addresses * $INTERNAL_IP4_ADDRESS
+d.add SubnetMasks * 255.255.255.255
+d.add InterfaceName $TUNDEV
+set State:/Network/Service/$TUNDEV/IPv4
+close
+SCUTIL
+            else
+                echo "sisi: no VPN DNS set up (servers='$vpn_dns' domains='$vpn_domains') — set dns_domains if internal names do not resolve" >&2
+            fi
+            ;;
+        disconnect)
+            scutil >/dev/null 2>&1 <<SCUTIL
+open
+remove State:/Network/Service/$TUNDEV/DNS
+remove State:/Network/Service/$TUNDEV/IPv4
+close
+SCUTIL
+            ;;
+    esac
+fi
+exit $rc
+EOF
+    } > "$SISI_WRAPPER" && chmod 755 "$SISI_WRAPPER"
+}
+
+# ── State ────────────────────────────────────────────────────────────────────
+
+pushed() { sed -n "s/^$1=//p" "$SISI_ENV_LOG" 2>/dev/null | head -1; }
+
+# Every OpenConnect started by sisi, recognised by its pid-file argument, so
+# other VPNs are never touched.
+sisi_pids() {
+    ps -ax -o pid=,command= | awk -v bin="$SISI_OPENCONNECT" -v arg="--pid-file $SISI_PIDFILE" '
+        $2 == bin && index($0, arg) { print $1 }'
+}
+
+tunnel_device() {
+    local dev; dev="$(pushed TUNDEV)"
+    [[ -n "$dev" ]] && ifconfig "$dev" >/dev/null 2>&1 && print -r -- "$dev"
+}
+
+is_connected() { [[ -n "$(sisi_pids)" && -n "$(tunnel_device)" ]]; }
+
+route_field() { route -n get "$1" 2>/dev/null | awk -v f="$2:" '$1 == f { print $2 }'; }
+
+# ── Gateway route ────────────────────────────────────────────────────────────
+
+gateway_ips() {
+    local host="${cfg[address]#*://}"
+    host="${host%%/*}"; host="${host%%:*}"
+    if [[ "$host" == <0-255>.<0-255>.<0-255>.<0-255> ]]; then
+        print -r -- "$host"
+    else
+        dscacheutil -q host -a name "$host" 2>/dev/null | awk '/^ip_address:/ { print $2 }'
+    fi
+}
+
+# vpnc-script pins the gateway to the default route while connected.
+#  - After an unclean end that route can survive and block the next connect.
+#  - When another split-tunnel VPN covers the gateway, pinning it only after
+#    connecting would cut the connection, so it is pinned beforehand.
+prepare_gateway_route() {
+    local ip via default_if gw
+    default_if="$(route_field default interface)"
+    gw="$(route_field default gateway)"
+    for ip in ${(f)"$(gateway_ips)"}; do
+        if ! pgrep -x openconnect >/dev/null 2>&1 &&
+            netstat -rn -f inet | awk -v ip="$ip" '$1 == ip && $3 ~ /H/ && $3 ~ /S/ { found = 1 } END { exit !found }'; then
+            sudo route -n delete -host "$ip" >/dev/null 2>&1
+        fi
+        via="$(route_field "$ip" interface)"
+        if [[ "$via" == utun* && -n "$gw" && "$via" != "$default_if" ]]; then
+            say "Reaching $ip through $default_if instead of the other VPN ($via)"
+            sudo route -n add -host "$ip" "$gw" >/dev/null && pinned+=("$ip")
+        fi
+    done
+}
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+cmd_connect() {  # [--full] [--debug]
+    local arg mode=gateway debug=0
+    [[ -n "${cfg[routes]}" ]] && mode=routes
+    for arg in "$@"; do
+        case "$arg" in
+            --full)  mode=full ;;
+            --debug) debug=1 ;;
+            *) fail "unknown option: $arg"; return 2 ;;
+        esac
+    done
+    if is_connected; then
+        good "Already connected to ${cfg[address]}"
+        return 0
+    fi
+    stop_openconnect || return 1
+
+    local creds="" ip
+    local -a pinned
+    get_credentials || return 1
+    rm -f "$SISI_STATE_DIR"/env-*.log(N) "$SISI_PIDFILE"
+    write_wrapper "$mode" || { fail "cannot write $SISI_WRAPPER"; return 1; }
+    prepare_gateway_route
+
+    local server="${cfg[address]}"
+    [[ "$server" == https://* ]] || server="https://$server"
+    local -a args
+    args=(--protocol=anyconnect --script "$SISI_WRAPPER" --pid-file "$SISI_PIDFILE"
+          --user "${cfg[user]}" --passwd-on-stdin)
+    [[ -n "${cfg[authgroup]}" ]]  && args+=(--authgroup "${cfg[authgroup]}")
+    [[ -n "${cfg[servercert]}" ]] && args+=(--servercert "${cfg[servercert]}")
+
+    say "Connecting to ${cfg[address]} as ${cfg[user]} ..."
+    local rc
+    if (( debug )); then
+        print -r -- "$creds" | sudo "$SISI_OPENCONNECT" "${args[@]}" -v "$server"
+        rc=${pipestatus[2]}
+    else
+        # one attempt only: repeating a wrong password can lock the account
+        print -r -- "$creds" | sudo "$SISI_OPENCONNECT" "${args[@]}" --background "$server" > "$SISI_LOG" 2>&1
+        rc=${pipestatus[2]}
+        if (( rc == 0 )); then
+            sleep 1
+            if is_connected; then
+                cmd_status
+                return 0
+            fi
+            rc=1
+        fi
+        stop_openconnect
+        fail "Could not connect. Last lines of $SISI_LOG:"
+        tail -n 12 "$SISI_LOG" >&2
+    fi
+    if (( rc != 0 )); then
+        for ip in "${pinned[@]}"; do sudo route -n delete -host "$ip" >/dev/null 2>&1; done
+    fi
+    return $rc
+}
+
+stop_openconnect() {
+    local -a pids
+    local waited=0 dev
+    pids=(${(f)"$(sisi_pids)"})
+    (( ${#pids} )) || return 0
+    dev="$(tunnel_device)"
+    # SIGINT lets OpenConnect put routes and DNS back; SIGKILL does not
+    sudo kill -INT "${pids[@]}" || { fail "could not stop OpenConnect"; return 1; }
+    while [[ -n "$(sisi_pids)" ]] && (( waited < SISI_STOP_TIMEOUT * 2 )); do
+        sleep 0.5
+        (( waited += 1 ))
+    done
+    pids=(${(f)"$(sisi_pids)"})
+    if (( ${#pids} )); then
+        warn "OpenConnect did not stop in ${SISI_STOP_TIMEOUT}s, forcing it"
+        sudo kill -KILL "${pids[@]}"
+        sleep 1
+        [[ -z "$(sisi_pids)" ]] || { fail "OpenConnect is still running"; return 1; }
+        if [[ -n "$dev" ]]; then
+            print -l open "remove State:/Network/Service/$dev/DNS" \
+                "remove State:/Network/Service/$dev/IPv4" close | sudo scutil >/dev/null 2>&1
+        fi
+    fi
+    rm -f "$SISI_PIDFILE"
+}
+
+cmd_disconnect() {
+    if [[ -z "$(sisi_pids)" ]]; then
+        say "Not connected"
+        return 0
+    fi
+    stop_openconnect || return 1
+    good "Disconnected"
+}
+
+cmd_status() {
+    if ! is_connected; then
+        say "○ Not connected"
+        return 1
+    fi
+    local dev routing count servers domains
+    dev="$(tunnel_device)"
+    if [[ "$(route_field default interface)" == "$dev" ]]; then
+        routing="full tunnel"
+    else
+        count="$(netstat -rn -f inet | awk -v d="$dev" '$4 == d && $1 != "224.0.0/4"' | wc -l)"
+        routing="split tunnel, ${count// /} routes"
+    fi
+    good "Connected to ${cfg[address]}"
+    say  "  Tunnel   $dev  $(pushed INTERNAL_IP4_ADDRESS)"
+    say  "  Uptime   $(ps -o etime= -p "$(sisi_pids | head -1)" | tr -d ' ')"
+    say  "  Routing  $routing"
+    servers="$(pushed INTERNAL_IP4_DNS)"
+    domains="$(pushed CISCO_DEF_DOMAIN) ${cfg[dns_domains]}"
+    domains="${${domains# }% }"
+    if [[ "${cfg[dns]}" == split && -n "$servers" && -n "$domains" ]]; then
+        say "  DNS      $domains → $servers"
+    else
+        say "  DNS      unchanged"
+    fi
+}
+
+cmd_test() {  # <host|ip>
+    local target="$1" ip dev iface
+    [[ -n "$target" ]] || { say "usage: sisi test <host|ip>"; return 2; }
+    if [[ "$target" == <0-255>.<0-255>.<0-255>.<0-255> ]]; then
+        ip="$target"
+    else
+        # the system resolver; dig and nslookup do not see scoped resolvers
+        ip="$(dscacheutil -q host -a name "$target" | awk '/^ip_address:/ { print $2; exit }')"
+        [[ -n "$ip" ]] || { fail "$target does not resolve — if it is internal, add its domain to dns_domains"; return 1; }
+    fi
+    dev="$(tunnel_device)"
+    iface="$(route_field "$ip" interface)"
+    if [[ -n "$dev" && "$iface" == "$dev" ]] && is_connected; then
+        say "$target ($ip) → VPN ($iface)"
+    else
+        say "$target ($ip) → not through this VPN (${iface:-no route})"
+    fi
+}
+
+cmd_launcher() {
+    local dir="${1:-$SISI_STATE_DIR/launcher}" spec name title mode
+    mkdir -p "$dir" || return 1
+    for spec in "connect:VPN Connect:compact" "disconnect:VPN Disconnect:compact" \
+                "toggle:VPN Toggle:compact" "status:VPN Status:fullOutput"; do
+        IFS=: read -r name title mode <<< "$spec"
+        cat > "$dir/sisi-$name.sh" <<EOF
+#!/bin/zsh
+# @raycast.schemaVersion 1
+# @raycast.title $title
+# @raycast.mode $mode
+# @raycast.packageName sisi
+exec "$SISI_SELF" $name
+EOF
+        chmod 755 "$dir/sisi-$name.sh"
+    done
+    good "Launcher commands written to $dir"
+    say  "  Add that folder in Raycast (Script Commands) or import it in Tinycast."
+    say  "  They need the rule from 'sisi sudoers', and password and totp in the config."
+}
+
+cmd_sudoers() {
+    local me; me="$(id -un)"
+    cat <<EOF
+# Lets sisi run without asking for your Mac password. Install with:
+#   sisi sudoers | sudo tee /etc/sudoers.d/sisi >/dev/null && sudo chmod 440 /etc/sudoers.d/sisi
+# OpenConnect runs scripts as root, so this effectively gives $me passwordless root.
+$me ALL=(root) NOPASSWD: $SISI_OPENCONNECT, /bin/kill, /sbin/route, /usr/sbin/scutil
+EOF
+}
+
+cmd_help() {
+    cat <<'EOF'
+sisi — Cisco AnyConnect VPN from the terminal
+
+  sisi connect           connect (one login attempt)
+  sisi connect --full    send all IPv4 traffic through the VPN this time
+  sisi connect --debug   stay in the foreground and show OpenConnect's output
+  sisi disconnect        disconnect, restoring routes and DNS
+  sisi toggle            connect if down, disconnect if up
+  sisi reconnect         disconnect, then connect with the current config
+  sisi status            tunnel, routing and DNS
+  sisi test <host|ip>    does traffic to this host use the VPN?
+  sisi env               what the gateway pushed on the last connect
+  sisi logs              OpenConnect's output from the last connect
+  sisi setup             create the config file
+  sisi launcher [dir]    write Raycast / Tinycast commands
+  sisi sudoers           print a passwordless-sudo rule
+
+  Config  ~/.sisi.conf   (or set SISI_CONFIG)
+  State   ~/.sisi/
+EOF
+}
+
+main() {
+    local cmd="${1:-help}"
+    (( $# )) && shift
+    case "$cmd" in
+        help|-h|--help) cmd_help; return ;;
+        setup)          cmd_setup; return ;;
+    esac
+
+    mkdir -p "$SISI_STATE_DIR" && chmod 700 "$SISI_STATE_DIR" || return 1
+    case "$cmd" in
+        env)  [[ -r "$SISI_ENV_LOG" ]] && cat "$SISI_ENV_LOG" || say "No connection recorded yet"; return ;;
+        logs) [[ -r "$SISI_LOG" ]] && cat "$SISI_LOG" || say "No log yet"; return ;;
+    esac
+
+    find_tools || return 1
+    case "$cmd" in
+        # these must work even when the config is broken or gone
+        disconnect) cmd_disconnect; return ;;
+        launcher)   cmd_launcher "$@"; return ;;
+        sudoers)    cmd_sudoers; return ;;
+    esac
+
+    load_config || return 1
+    case "$cmd" in
+        connect)   cmd_connect "$@" ;;
+        toggle)    if is_connected; then cmd_disconnect; else cmd_connect "$@"; fi ;;
+        reconnect) cmd_disconnect && cmd_connect "$@" ;;
+        status)    cmd_status ;;
+        test)      cmd_test "$@" ;;
+        *)         fail "unknown command: $cmd (try: sisi help)"; return 2 ;;
+    esac
+}
+
+# Sourcing the file only defines the functions, which is what the tests do
+[[ "$ZSH_EVAL_CONTEXT" == *:file ]] || main "$@"
