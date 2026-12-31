@@ -1,0 +1,27 @@
+# sisi config: key=value, one per line, no spaces around "=".
+
+address=vpn.example.com
+user=your.username
+
+# Leave the password out to be asked for it, or read it from a command:
+#password=your-password
+#password_cmd=security find-generic-password -w -s sisi-password
+
+# One-time code. Give the base32 secret (or otpauth:// link) to have the code
+# generated, or a command that prints a code. With neither, sisi asks for it.
+#totp=BASE32SECRET
+#totp_cmd=op item get "Work VPN" --otp
+# The gateway wants no code at all:
+#otp=no
+
+# Networks to send through the VPN. Without this the gateway decides.
+#routes=10.0.0.0/8 172.16.0.0/12
+
+# split: the VPN's DNS servers answer only for the VPN's domains (default)
+# none : leave DNS alone
+#dns=split
+#dns_domains=corp.example.com
+
+# Only if the gateway needs them:
+#authgroup=Employees
+#servercert=pin-sha256:...

@@ -78,6 +78,7 @@ valid_route() {
     [[ "$1" == <0-255>.<0-255>.<0-255>.<0-255> || "$1" == <0-255>.<0-255>.<0-255>.<0-255>/<1-32> ]]
 }
 
+# Keep the template below identical to sisi.conf.example
 cmd_setup() {
     if [[ -e "$SISI_CONFIG" ]]; then
         say "Config already exists: $SISI_CONFIG"

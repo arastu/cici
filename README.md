@@ -47,7 +47,8 @@ sisi disconnect
 
 ## Configure
 
-`~/.sisi.conf` holds `key=value` lines, with no spaces around `=`. Values are read literally, so
+`sisi setup` (run by the installer) creates `~/.sisi.conf`; [`sisi.conf.example`](sisi.conf.example)
+shows what is in it. The file holds `key=value` lines, with no spaces around `=`. Values are read literally, so
 a password can contain any character.
 
 | Key | Meaning |
